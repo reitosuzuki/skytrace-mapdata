@@ -1,0 +1,87 @@
+# 世界地図データ（PMTiles）を作って Releases に載せる。
+# Actions の画面で「Release world map」→「Run workflow」から手動で実行する。
+#
+# 元データ：Protomaps の日次ビルド（OpenStreetMap 由来、ODbL）
+# 出力（Releases の添付ファイル）：
+#   world.pmtiles   … 世界全域、最大ズーム maxzoom まで
+#   manifest.json   … 版・容量・SHA-256・元データ（アプリが更新の有無と破損を確かめる）
+# アプリは常に最新版を次の URL から取る：
+#   https://github.com/reitosuzuki/skytrace-mapdata/releases/latest/download/manifest.json
+#   https://github.com/reitosuzuki/skytrace-mapdata/releases/latest/download/world.pmtiles
+name: Release world map
+
+on:
+  workflow_dispatch:
+    inputs:
+      maxzoom:
+        description: "最大ズーム（7 で約 180 MB）"
+        default: "7"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: pmtiles CLI を取得
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' --dir /tmp/pmtiles
+          tar -xzf /tmp/pmtiles/*.tar.gz -C /tmp/pmtiles
+          sudo install /tmp/pmtiles/pmtiles /usr/local/bin/pmtiles
+          pmtiles version
+
+      - name: 最新の日次ビルドを探す
+        id: source
+        run: |
+          for i in $(seq 0 14); do
+            day=$(date -u -d "-$i day" +%Y%m%d)
+            url="https://build.protomaps.com/${day}.pmtiles"
+            if curl -sfI "$url" >/dev/null; then
+              echo "url=$url" >> "$GITHUB_OUTPUT"
+              echo "day=$day" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "Protomaps の日次ビルドが見つかりませんでした" >&2
+          exit 1
+
+      - name: 世界全域を切り出す
+        run: |
+          pmtiles extract "${{ steps.source.outputs.url }}" world.pmtiles \
+            --maxzoom="${{ inputs.maxzoom }}" --download-threads=8
+          pmtiles verify world.pmtiles
+          ls -l world.pmtiles
+
+      - name: manifest.json を作る
+        run: |
+          bytes=$(stat -c %s world.pmtiles)
+          sha=$(sha256sum world.pmtiles | cut -d' ' -f1)
+          version="${{ steps.source.outputs.day }}-z${{ inputs.maxzoom }}"
+          cat > manifest.json <<JSON
+          {
+            "version": "${version}",
+            "maxzoom": ${{ inputs.maxzoom }},
+            "bytes": ${bytes},
+            "sha256": "${sha}",
+            "source": "${{ steps.source.outputs.url }}",
+            "attribution": "© OpenStreetMap contributors, Protomaps",
+            "license": "ODbL-1.0"
+          }
+          JSON
+          cat manifest.json
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Releases に載せる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "map-${VERSION}" world.pmtiles manifest.json \
+            --title "World map ${VERSION}" \
+            --notes "世界全域・最大ズーム ${{ inputs.maxzoom }}。元データ：${{ steps.source.outputs.url }}（© OpenStreetMap contributors, Protomaps / ODbL）" \
+            --latest
